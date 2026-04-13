@@ -1,5 +1,4 @@
 import 'package:flutter/material.dart';
-import 'package:google_fonts/google_fonts.dart';
 import 'package:go_router/go_router.dart';
 import '../../shared/theme/app_theme.dart';
 import '../../core/supabase_service.dart';
@@ -15,23 +14,30 @@ class ChatScreen extends StatefulWidget {
 }
 
 class _ChatScreenState extends State<ChatScreen> {
-  final _inputController = TextEditingController();
+  final _inputController  = TextEditingController();
   final _scrollController = ScrollController();
 
   late final SessionCrypto _crypto;
-  bool _cryptoReady = false;
+  bool _cryptoReady        = false;
+  bool _isAtBottom         = true;
+  bool _initialScrollDone  = false;
 
   @override
   void initState() {
     super.initState();
     _initCrypto();
+    _scrollController.addListener(_trackScroll);
   }
 
   Future<void> _initCrypto() async {
     _crypto = SessionCrypto(sessionId: widget.sessionId);
+
+    // Step 1: Generate keypair, publish patient public key
     await _crypto.initiate();
 
-    SupabaseService.providerKeyStream(widget.sessionId).listen((providerKey) async {
+    // Step 2: Listen for provider public key → complete handshake
+    SupabaseService.providerKeyStream(widget.sessionId)
+        .listen((providerKey) async {
       if (providerKey != null && !_cryptoReady) {
         await _crypto.completeHandshake(providerKey);
         if (mounted) setState(() => _cryptoReady = true);
@@ -39,24 +45,56 @@ class _ChatScreenState extends State<ChatScreen> {
     });
   }
 
+  void _trackScroll() {
+    if (!_scrollController.hasClients) return;
+    final max     = _scrollController.position.maxScrollExtent;
+    final current = _scrollController.offset;
+    _isAtBottom   = (max - current) < 80;
+  }
+
+  void _scrollToBottomSafe() {
+    if (!_scrollController.hasClients) return;
+    final max = _scrollController.position.maxScrollExtent;
+    if (!max.isFinite) return;
+    _scrollController.animateTo(max,
+        duration: const Duration(milliseconds: 200), curve: Curves.easeOut);
+  }
+
   Future<void> _send() async {
     final text = _inputController.text.trim();
     if (text.isEmpty) return;
+
+    if (!_cryptoReady) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+            content: Text('Secure connection not ready yet — please wait')),
+      );
+      return;
+    }
+
     _inputController.clear();
 
-    final content = _cryptoReady
-        ? _crypto.encryptMessage(text)
-        : text;
-
-    await SupabaseService.sendMessage(
+    // Encrypt → send → cache plaintext by returned message ID
+    final ciphertext = _crypto.encryptMessage(text);
+    final messageId  = await SupabaseService.sendMessage(
       sessionId: widget.sessionId,
-      content: content,
-      sender: 'patient',
+      content:   ciphertext,
+      sender:    'patient',
     );
+    _crypto.cacheOwnMessage(messageId, text);
+  }
+
+  // Decrypt any message — cache checked first (own messages never re-decrypted)
+  String _displayContent(Map<String, dynamic> msg) {
+    if (!_cryptoReady) return '···';
+    final raw       = (msg['content'] ?? '') as String;
+    final messageId = msg['id'] as String?;
+    return _crypto.decryptMessage(raw, messageId: messageId);
   }
 
   @override
   void dispose() {
+    _scrollController.removeListener(_trackScroll);
     _inputController.dispose();
     _scrollController.dispose();
     super.dispose();
@@ -70,149 +108,178 @@ class _ChatScreenState extends State<ChatScreen> {
         child: Column(
           children: [
 
-            // HEADER
+            // ── Header ────────────────────────────────────────
             Container(
               color: AppTheme.primary,
-              padding: const EdgeInsets.all(12),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
               child: Row(
                 children: [
-                  const Text('Provider', style: TextStyle(color: Colors.white)),
+                  IconButton(
+                    icon: const Icon(Icons.arrow_back,
+                        color: Colors.white, size: 20),
+                    onPressed: () => context.pop(),
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(),
+                  ),
+                  const SizedBox(width: 8),
+                  const Text('Provider',
+                      style: TextStyle(
+                          color: Colors.white, fontWeight: FontWeight.w600)),
                   const Spacer(),
+                  Icon(_cryptoReady ? Icons.lock : Icons.lock_open,
+                      size: 13, color: Colors.white70),
+                  const SizedBox(width: 4),
                   Text(
-                    _cryptoReady ? 'Encrypted' : 'Connecting...',
-                    style: const TextStyle(color: Colors.white70),
+                    _cryptoReady ? 'End-to-end encrypted' : 'Connecting...',
+                    style: const TextStyle(color: Colors.white70, fontSize: 12),
                   ),
                 ],
               ),
             ),
 
-            // MESSAGES
+            // ── Location request card (stream-driven) ─────────
+            // Separate from message list — appears at top when a request
+            // is pending and disappears once responded.
+            StreamBuilder<Map<String, dynamic>?>(
+              stream: SupabaseService.locationRequestStream(widget.sessionId),
+              builder: (context, snapshot) {
+                final request = snapshot.data;
+
+                // No pending request — show nothing
+                if (request == null || request['responded'] == true) {
+                  return const SizedBox.shrink();
+                }
+
+                return Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+                  child: LocationRequestCard(
+                    sessionId:  widget.sessionId,
+                    reason:     request['reason'] as String,
+                    reasonNote: request['reason_note'] as String?,
+                    onRespond: (response) async {
+                      if (!_cryptoReady) return;
+                      final encrypted = _crypto.encryptMessage(response);
+                      final id = await SupabaseService.sendMessage(
+                        sessionId: widget.sessionId,
+                        content:   encrypted,
+                        sender:    'patient',
+                      );
+                      _crypto.cacheOwnMessage(id, response);
+                    },
+                  ),
+                );
+              },
+            ),
+
+            // ── Messages ──────────────────────────────────────
             Expanded(
               child: StreamBuilder<List<Map<String, dynamic>>>(
                 stream: SupabaseService.messagesStream(widget.sessionId),
                 builder: (context, snapshot) {
-                  final messages = snapshot.data ?? [];
+                  if (snapshot.connectionState == ConnectionState.waiting) {
+                    return const Center(child: CircularProgressIndicator());
+                  }
 
+                  final messages = snapshot.data ?? [];
                   if (messages.isEmpty) {
-                    return const Center(child: Text('Waiting for provider...'));
+                    return const Center(
+                      child: Text('Waiting for provider to join...',
+                          style: TextStyle(color: AppTheme.ink)),
+                    );
                   }
 
                   WidgetsBinding.instance.addPostFrameCallback((_) {
-                    if (_scrollController.hasClients) {
-                      _scrollController.jumpTo(
-                        _scrollController.position.maxScrollExtent,
-                      );
+                    if (!_initialScrollDone) {
+                      _initialScrollDone = true;
+                      _scrollToBottomSafe();
+                    } else if (_isAtBottom) {
+                      _scrollToBottomSafe();
                     }
                   });
 
-                  return ListView.builder(
-                    controller: _scrollController,
-                    padding: const EdgeInsets.all(12),
-                    itemCount: messages.length,
-                    itemBuilder: (context, i) {
-                      final msg = messages[i];
-                      final isMe = msg['sender'] == 'patient';
+                  return NotificationListener<ScrollNotification>(
+                    onNotification: (_) { _trackScroll(); return false; },
+                    child: ListView.builder(
+                      controller: _scrollController,
+                      padding:    const EdgeInsets.all(12),
+                      itemCount:  messages.length,
+                      itemBuilder: (context, i) {
+                        final msg   = messages[i];
+                        final isMe  = msg['sender'] == 'patient';
+                        final content = _displayContent(msg);
 
-                      final isLocationRequest = msg['content']
-                          .toString()
-                          .contains('Location requested');
-
-                      if (!isMe && isLocationRequest) {
-                        return LocationRequestCard(
-                          onRespond: (response) async {
-                            final content = _cryptoReady
-                                ? _crypto.encryptMessage(response)
-                                : response;
-
-                            await SupabaseService.sendMessage(
-                              sessionId: widget.sessionId,
-                              content: content,
-                              sender: 'patient',
-                            );
-                          },
-                        );
-                      }
-
-                      final content = _cryptoReady && msg['sender'] == 'provider'
-                          ? _crypto.decryptMessage(msg['content'] as String)
-                          : msg['content'] as String;
-
-                      final time = DateTime.parse(msg['created_at'] as String).toLocal();
-                      final timeStr =
-                          '${time.hour.toString().padLeft(2, '0')}:${time.minute.toString().padLeft(2, '0')}';
-
-                      return Padding(
-                        padding: const EdgeInsets.only(bottom: 12),
-                        child: Align(
-                          alignment:
-                              isMe ? Alignment.centerRight : Alignment.centerLeft,
-                          child: ConstrainedBox(
-                            constraints: const BoxConstraints(maxWidth: 280),
-                            child: Column(
-                              crossAxisAlignment: isMe
-                                  ? CrossAxisAlignment.end
-                                  : CrossAxisAlignment.start,
-                              children: [
-                                Container(
-                                  padding: const EdgeInsets.symmetric(
-                                      horizontal: 14, vertical: 10),
-                                  decoration: BoxDecoration(
-                                    color:
-                                        isMe ? AppTheme.primary : Colors.white,
-                                    borderRadius: BorderRadius.circular(12),
-                                    border: isMe
-                                        ? null
-                                        : Border.all(
-                                            color: AppTheme.border,
-                                            width: 0.5,
-                                          ),
-                                  ),
-                                  child: Text(
-                                    content,
-                                    style: GoogleFonts.ebGaramond(
-                                      fontSize: 14,
-                                      color:
-                                          isMe ? Colors.white : AppTheme.ink,
-                                      height: 1.5,
+                        return Padding(
+                          padding: const EdgeInsets.only(bottom: 12),
+                          child: Align(
+                            alignment: isMe
+                                ? Alignment.centerRight
+                                : Alignment.centerLeft,
+                            child: ConstrainedBox(
+                              constraints: const BoxConstraints(maxWidth: 280),
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 12, vertical: 10),
+                                decoration: BoxDecoration(
+                                  color: isMe
+                                      ? AppTheme.primary
+                                      : Colors.white,
+                                  borderRadius: BorderRadius.circular(12),
+                                  boxShadow: [
+                                    BoxShadow(
+                                      color:      Colors.black.withOpacity(0.05),
+                                      blurRadius: 4,
+                                      offset: const Offset(0, 1),
                                     ),
-                                  ),
+                                  ],
                                 ),
-                                const SizedBox(height: 3),
-                                Text(
-                                  isMe ? '$timeStr · encrypted' : timeStr,
-                                  style: GoogleFonts.ebGaramond(
-                                    fontSize: 10,
-                                    color: AppTheme.ink.withOpacity(0.35),
-                                  ),
-                                ),
-                              ],
+                                child: Text(content,
+                                    style: TextStyle(
+                                      color: isMe
+                                          ? Colors.white
+                                          : AppTheme.ink,
+                                      fontSize: 14,
+                                    )),
+                              ),
                             ),
                           ),
-                        ),
-                      );
-                    },
+                        );
+                      },
+                    ),
                   );
                 },
               ),
             ),
 
-            // INPUT
-            Padding(
-              padding: const EdgeInsets.all(10),
+            // ── Input ─────────────────────────────────────────
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                border: Border(top: BorderSide(color: Colors.grey.shade200)),
+              ),
               child: Row(
                 children: [
                   Expanded(
                     child: TextField(
-                      controller: _inputController,
+                      controller:  _inputController,
                       onSubmitted: (_) => _send(),
-                      decoration: const InputDecoration(
-                        hintText: 'Describe your symptoms...',
+                      style: const TextStyle(color: AppTheme.ink),
+                      decoration: InputDecoration(
+                        hintText: _cryptoReady
+                            ? 'Describe your symptoms...'
+                            : 'Waiting for secure connection...',
+                        hintStyle: const TextStyle(
+                            color: Colors.black45, fontSize: 13),
+                        border: InputBorder.none,
                       ),
                     ),
                   ),
                   IconButton(
-                    onPressed: _send,
-                    icon: const Icon(Icons.send),
+                    onPressed: _cryptoReady ? _send : null,
+                    icon: Icon(Icons.send,
+                        color: _cryptoReady
+                            ? AppTheme.primary
+                            : Colors.grey),
                   ),
                 ],
               ),
